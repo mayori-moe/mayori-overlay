@@ -5,10 +5,10 @@ EAPI=8
 
 inherit crossdev flag-o-matic toolchain-funcs prefix
 
-DESCRIPTION="Light, fast and, simple C library focused on standards-conformance and safety (with mimalloc)"
+DESCRIPTION="Light, fast and, simple C library focused on standards-conformance and safety"
 HOMEPAGE="https://musl.libc.org https://github.com/microsoft/mimalloc"
 
-MIMALLOC_PV="3.7.1"
+MIMALLOC_PV="3.7.2"
 
 if [[ ${PV} == 9999 ]] ; then
 	EGIT_REPO_URI="https://git.musl-libc.org/git/musl"
