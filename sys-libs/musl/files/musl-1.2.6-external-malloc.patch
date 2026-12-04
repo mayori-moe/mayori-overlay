@@ -1,5 +1,5 @@
 diff --git a/Makefile b/Makefile
-index 3ad88b3..4f54d80 100644
+index 3ad88b3..08762d1 100644
 --- a/Makefile
 +++ b/Makefile
 @@ -18,7 +18,8 @@ libdir = $(prefix)/lib
@@ -22,7 +22,7 @@ index 3ad88b3..4f54d80 100644
  INSTALL = $(srcdir)/tools/install.sh
  
  ARCH_INCLUDES = $(wildcard $(srcdir)/arch/$(ARCH)/bits/*.h)
-@@ -86,11 +90,59 @@ all:
+@@ -86,11 +90,66 @@ all:
  
  else
  
@@ -46,6 +46,13 @@ index 3ad88b3..4f54d80 100644
 +EXT_MALLOC_GLUE ?= $(srcdir)/src/malloc/external/hardened-malloc-glue.c
 +EXT_MALLOC_CFLAGS ?= -std=gnu23 $(EXT_MALLOC_COMMON_CFLAGS) \
 +	-I$(HARDENED_MALLOC_DIR)/include -iquote $(HARDENED_MALLOC_DIR) \
++	$(CPPFLAGS) $(CFLAGS) -O3
++else ifeq ($(EXT_MALLOC),rpmalloc)
++EXT_MALLOC_OBJ ?= obj/rpmalloc.o
++RPMALLOC_DIR ?= $(srcdir)/../rpmalloc
++EXT_MALLOC_GLUE ?= $(srcdir)/src/malloc/external/rpmalloc-glue.c
++EXT_MALLOC_CFLAGS ?= -std=gnu11 $(EXT_MALLOC_COMMON_CFLAGS) \
++	-I$(RPMALLOC_DIR)/rpmalloc \
 +	$(CPPFLAGS) $(CFLAGS) -O3
 +else
 +EXT_MALLOC_OBJ ?= obj/mimalloc.o
@@ -84,7 +91,7 @@ index 3ad88b3..4f54d80 100644
  
  $(OBJ_DIRS):
  	mkdir -p $@
-@@ -158,14 +210,30 @@ obj/%.lo: $(srcdir)/%.S
+@@ -158,14 +217,30 @@ obj/%.lo: $(srcdir)/%.S
  obj/%.lo: $(srcdir)/%.c $(GENH) $(IMPH)
  	$(CC_CMD)
  

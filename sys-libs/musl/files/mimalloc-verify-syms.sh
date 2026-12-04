@@ -1,6 +1,6 @@
 #!/bin/sh
 # Verify symbol and TLS section hygiene for external-allocator-backed musl libc
-# (mimalloc or hardened_malloc).
+# (mimalloc, hardened_malloc, or rpmalloc).
 # Usage:
 #   verify-syms.sh obj  <path/to/ext_malloc.o>
 #   verify-syms.sh dso  <path/to/libc.so>
@@ -25,7 +25,7 @@ fail() {
 }
 
 ALLOWED_OBJ_SYMS='^(malloc|calloc|realloc|free|aligned_alloc|malloc_usable_size|__libc_malloc|__libc_malloc_impl|__libc_calloc|__libc_realloc|__libc_free|__malloc_donate|__malloc_atfork)$'
-LEAK_RE='^(_?mi_|h_(malloc|calloc|realloc|free|aligned_alloc|posix_memalign|memalign|valloc|pvalloc|cfree|mallopt|mallinfo)|chacha_|fatal_error$)'
+LEAK_RE='^(_?mi_|h_(malloc|calloc|realloc|free|aligned_alloc|posix_memalign|memalign|valloc|pvalloc|cfree|mallopt|mallinfo)|chacha_|fatal_error$|rp(malloc|calloc|realloc|free|zalloc|aligned_|memalign|posix_memalign|valloc|pvalloc)|_Z[nd][aw])'
 
 case "$mode" in
 obj)
@@ -70,7 +70,8 @@ dso)
 		malloc calloc realloc free aligned_alloc memalign posix_memalign \
 		reallocarray malloc_usable_size \
 		environ getauxval getrusage sysinfo prctl \
-		mmap munmap mprotect mremap madvise getrandom sysconf write abort fputs
+		mmap munmap mprotect mremap madvise getrandom sysconf write abort fputs \
+		clock_gettime open read close sched_yield syscall snprintf strstr getrlimit
 	do
 		printf '%s\n' "$exported" | grep -qx "$sym" \
 			|| fail "missing required dynamic symbol in libc.so: $sym"

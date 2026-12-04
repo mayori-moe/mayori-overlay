@@ -5,11 +5,12 @@ EAPI=8
 
 inherit crossdev flag-o-matic toolchain-funcs prefix
 
-DESCRIPTION="Light, fast and, simple C library focused on standards-conformance and safety"
-HOMEPAGE="https://musl.libc.org https://github.com/microsoft/mimalloc https://github.com/GrapheneOS/hardened_malloc"
+DESCRIPTION="Light, fast and, simple C library focused on standards-conformance and safety (with mimalloc/hardened_malloc/rpmalloc)"
+HOMEPAGE="https://musl.libc.org https://github.com/microsoft/mimalloc https://github.com/GrapheneOS/hardened_malloc https://github.com/mjansson/rpmalloc"
 
 MIMALLOC_PV="3.7.2"
 HARDENED_MALLOC_PV="2026113000"
+RPMALLOC_COMMIT="b4dce427dd5b25a156994bc2cb57ea04c34ff94f"
 
 if [[ ${PV} == 9999 ]] ; then
 	EGIT_REPO_URI="https://git.musl-libc.org/git/musl"
@@ -36,12 +37,13 @@ SRC_URI+="
 	https://dev.gentoo.org/~blueness/musl-misc/iconv.c
 	mimalloc? ( https://github.com/microsoft/mimalloc/archive/refs/tags/v${MIMALLOC_PV}.tar.gz -> mimalloc-${MIMALLOC_PV}.tar.gz )
 	hardened-malloc? ( https://github.com/GrapheneOS/hardened_malloc/archive/refs/tags/${HARDENED_MALLOC_PV}.tar.gz -> hardened_malloc-${HARDENED_MALLOC_PV}.tar.gz )
+	rpmalloc? ( https://github.com/mjansson/rpmalloc/archive/${RPMALLOC_COMMIT}.tar.gz -> rpmalloc-${RPMALLOC_COMMIT}.tar.gz )
 "
 
 LICENSE="MIT LGPL-2 GPL-2"
 SLOT="0"
-IUSE="crypt hardened-malloc headers-only +mimalloc split-usr"
-REQUIRED_USE="?? ( mimalloc hardened-malloc )"
+IUSE="crypt hardened-malloc headers-only +mimalloc rpmalloc split-usr"
+REQUIRED_USE="?? ( mimalloc hardened-malloc rpmalloc )"
 
 QA_SONAME="usr/lib/libc.so"
 QA_DT_NEEDED="usr/lib/libc.so"
@@ -116,12 +118,14 @@ src_prepare() {
 	cp "${DISTDIR}/${GETENT_FILE}" "${WORKDIR}"/misc/getent.c || die
 	cp "${DISTDIR}"/iconv.c "${WORKDIR}"/misc/iconv.c || die
 
-	if use mimalloc || use hardened-malloc ; then
+	if use mimalloc || use hardened-malloc || use rpmalloc ; then
 		mkdir -p src/malloc/external || die
 		if use mimalloc ; then
 			cp "${FILESDIR}"/mimalloc-glue.c src/malloc/external/mimalloc-glue.c || die
-		else
+		elif use hardened-malloc ; then
 			cp "${FILESDIR}"/hardened-malloc-glue.c src/malloc/external/hardened-malloc-glue.c || die
+		else
+			cp "${FILESDIR}"/rpmalloc-glue.c src/malloc/external/rpmalloc-glue.c || die
 		fi
 		cp "${FILESDIR}"/mimalloc-verify-syms.sh src/malloc/external/verify-syms.sh || die
 		chmod +x src/malloc/external/verify-syms.sh || die
@@ -143,7 +147,7 @@ src_configure() {
 		--syslibdir="${EPREFIX}${sysroot}/lib"
 		--disable-gcc-wrapper
 	)
-	if use mimalloc || use hardened-malloc ; then
+	if use mimalloc || use hardened-malloc || use rpmalloc ; then
 		myconf+=( --with-malloc=external )
 	fi
 
@@ -167,6 +171,14 @@ src_compile() {
 		emakeargs+=(
 			EXT_MALLOC=hardened_malloc
 			HARDENED_MALLOC_DIR="${WORKDIR}/hardened_malloc-${HARDENED_MALLOC_PV}"
+			OBJCOPY="$(tc-getOBJCOPY)"
+			NM="$(tc-getNM)"
+			READELF="$(tc-getREADELF)"
+		)
+	elif use rpmalloc ; then
+		emakeargs+=(
+			EXT_MALLOC=rpmalloc
+			RPMALLOC_DIR="${WORKDIR}/rpmalloc-${RPMALLOC_COMMIT}"
 			OBJCOPY="$(tc-getOBJCOPY)"
 			NM="$(tc-getNM)"
 			READELF="$(tc-getREADELF)"
@@ -204,6 +216,14 @@ src_install() {
 		emakeargs+=(
 			EXT_MALLOC=hardened_malloc
 			HARDENED_MALLOC_DIR="${WORKDIR}/hardened_malloc-${HARDENED_MALLOC_PV}"
+			OBJCOPY="$(tc-getOBJCOPY)"
+			NM="$(tc-getNM)"
+			READELF="$(tc-getREADELF)"
+		)
+	elif use rpmalloc ; then
+		emakeargs+=(
+			EXT_MALLOC=rpmalloc
+			RPMALLOC_DIR="${WORKDIR}/rpmalloc-${RPMALLOC_COMMIT}"
 			OBJCOPY="$(tc-getOBJCOPY)"
 			NM="$(tc-getNM)"
 			READELF="$(tc-getREADELF)"
