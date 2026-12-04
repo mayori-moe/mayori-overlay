@@ -348,6 +348,16 @@ pkg_preinst() {
 }
 
 pkg_postinst() {
+	if use hardened-malloc && ! just_headers ; then
+		ewarn "USE=hardened-malloc creates a large number of memory mappings (guard slabs"
+		ewarn "and guard regions). Make sure to raise vm.max_map_count substantially to"
+		ewarn "avoid ENOMEM failures, e.g. in /etc/sysctl.d/99-hardened-malloc.conf:"
+		ewarn "  vm.max_map_count = 1048576"
+		ewarn "Or apply immediately with:"
+		ewarn "  sysctl -w vm.max_map_count=1048576"
+		ewarn "See: https://github.com/GrapheneOS/hardened_malloc#traditional-linux-based-operating-systems"
+	fi
+
 	target_is_not_host && return 0
 
 	[[ -n "${ROOT}" ]] && return 0
