@@ -8,8 +8,8 @@ I'm running Gentoo with `musl` libc. If you are not using musl, be careful about
 
 ## Package Notes:
 
-[musl](https://musl.libc.org) with [mimalloc](https://github.com/microsoft/mimalloc) patch for better performance. Inspired by Chimera Linux's patch.
-If you want to patch with [rpmalloc](https://github.com/mjansson/rpmalloc), see [this repo](https://github.com/mayori-moe/gentoo_patches)
+[musl](https://musl.libc.org) with [mimalloc](https://github.com/microsoft/mimalloc), [rpmalloc](https://github.com/mjansson/rpmalloc) and [hardened_malloc](https://github.com/GrapheneOS/hardened_malloc) patch for better performance or security enhancement (written by Gemini 4 Neon and tested by me on my own machine). Inspired by Chimera Linux's patch.
+If you want a separate single-file patch with [rpmalloc](https://github.com/mjansson/rpmalloc), see [this repo](https://github.com/mayori-moe/gentoo_patches)
 
 [Cherry-KDE](https://github.com/nullxception/cherry-kde) theme
 
