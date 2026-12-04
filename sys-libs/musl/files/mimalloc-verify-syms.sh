@@ -1,7 +1,8 @@
 #!/bin/sh
-# Verify symbol and TLS section hygiene for mimalloc-backed musl libc.
+# Verify symbol and TLS section hygiene for external-allocator-backed musl libc
+# (mimalloc or hardened_malloc).
 # Usage:
-#   verify-syms.sh obj  <path/to/mimalloc.o>
+#   verify-syms.sh obj  <path/to/ext_malloc.o>
 #   verify-syms.sh dso  <path/to/libc.so>
 #   verify-syms.sh ar   <path/to/libc.a>
 
@@ -23,15 +24,18 @@ fail() {
 	exit 1
 }
 
+ALLOWED_OBJ_SYMS='^(malloc|calloc|realloc|free|aligned_alloc|malloc_usable_size|__libc_malloc|__libc_malloc_impl|__libc_calloc|__libc_realloc|__libc_free|__malloc_donate|__malloc_atfork)$'
+LEAK_RE='^(_?mi_|h_(malloc|calloc|realloc|free|aligned_alloc|posix_memalign|memalign|valloc|pvalloc|cfree|mallopt|mallinfo)|chacha_|fatal_error$)'
+
 case "$mode" in
 obj)
 	# 1. Must not carry any TLS sections (.tbss / .tdata)
 	tls_secs="$("$READELF" -SW "$target" | awk '$2 ~ /^\.(tbss|tdata)/ { print $2 }')"
 	[ -z "$tls_secs" ] || fail "unexpected TLS sections in object: $tls_secs"
 
-	# 2. Must not leak any global/weak mi_* or _mi_* symbols
-	leaked="$("$NM" --defined-only -g "$target" | awk '$3 ~ /^_?mi_/ { print $3 }')"
-	[ -z "$leaked" ] || fail "leaked mimalloc symbols in object: $leaked"
+	# 2. Must not define any global/weak symbol outside the exact 13 allowed hooks
+	extra="$("$NM" --defined-only -g "$target" | awk -v re="$ALLOWED_OBJ_SYMS" '$3 !~ re { print $3 }')"
+	[ -z "$extra" ] || fail "unexpected global/weak symbols in object: $extra"
 
 	# 3. Must not mark any public libc UND reference as STV_HIDDEN
 	#    (which would hide that symbol in libc.so's .dynsym when linked)
@@ -56,16 +60,17 @@ dso)
 		fail "libc.so must not contain a PT_TLS segment"
 	fi
 
-	# 2. libc.so must not export any mi_* or _mi_* dynamic symbols
-	leaked="$("$NM" -D --defined-only "$target" | awk '$3 ~ /^_?mi_/ { print $3 }')"
-	[ -z "$leaked" ] || fail "leaked mimalloc dynamic symbols in libc.so: $leaked"
+	# 2. libc.so must not export any internal allocator dynamic symbols
+	leaked="$("$NM" -D --defined-only "$target" | awk -v re="$LEAK_RE" '$3 ~ re { print $3 }')"
+	[ -z "$leaked" ] || fail "leaked external allocator dynamic symbols in libc.so: $leaked"
 
 	# 3. Verify standard allocator and key libc exports are intact
 	exported="$("$NM" -D --defined-only "$target" | awk '{ print $3 }')"
 	for sym in \
 		malloc calloc realloc free aligned_alloc memalign posix_memalign \
 		reallocarray malloc_usable_size \
-		environ getauxval getrusage sysinfo prctl
+		environ getauxval getrusage sysinfo prctl \
+		mmap munmap mprotect mremap madvise getrandom sysconf write abort fputs
 	do
 		printf '%s\n' "$exported" | grep -qx "$sym" \
 			|| fail "missing required dynamic symbol in libc.so: $sym"
@@ -73,9 +78,9 @@ dso)
 	;;
 
 ar)
-	# libc.a must not leak any global/weak mi_* or _mi_* symbols
-	leaked="$("$NM" --defined-only -g "$target" | awk '$3 ~ /^_?mi_/ { print $3 }')"
-	[ -z "$leaked" ] || fail "leaked mimalloc symbols in libc.a: $leaked"
+	# libc.a must not leak any internal allocator global/weak symbols
+	leaked="$("$NM" --defined-only -g "$target" | awk -v re="$LEAK_RE" '$3 ~ re { print $3 }')"
+	[ -z "$leaked" ] || fail "leaked external allocator symbols in libc.a: $leaked"
 	;;
 
 *)

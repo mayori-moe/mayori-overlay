@@ -6,9 +6,10 @@ EAPI=8
 inherit crossdev flag-o-matic toolchain-funcs prefix
 
 DESCRIPTION="Light, fast and, simple C library focused on standards-conformance and safety"
-HOMEPAGE="https://musl.libc.org https://github.com/microsoft/mimalloc"
+HOMEPAGE="https://musl.libc.org https://github.com/microsoft/mimalloc https://github.com/GrapheneOS/hardened_malloc"
 
 MIMALLOC_PV="3.7.2"
+HARDENED_MALLOC_PV="2026113000"
 
 if [[ ${PV} == 9999 ]] ; then
 	EGIT_REPO_URI="https://git.musl-libc.org/git/musl"
@@ -34,11 +35,13 @@ SRC_URI+="
 	https://gitlab.alpinelinux.org/alpine/aports/-/raw/${GETENT_COMMIT}/main/musl/getent.c -> ${GETENT_FILE}
 	https://dev.gentoo.org/~blueness/musl-misc/iconv.c
 	mimalloc? ( https://github.com/microsoft/mimalloc/archive/refs/tags/v${MIMALLOC_PV}.tar.gz -> mimalloc-${MIMALLOC_PV}.tar.gz )
+	hardened-malloc? ( https://github.com/GrapheneOS/hardened_malloc/archive/refs/tags/${HARDENED_MALLOC_PV}.tar.gz -> hardened_malloc-${HARDENED_MALLOC_PV}.tar.gz )
 "
 
 LICENSE="MIT LGPL-2 GPL-2"
 SLOT="0"
-IUSE="crypt headers-only +mimalloc split-usr"
+IUSE="crypt hardened-malloc headers-only +mimalloc split-usr"
+REQUIRED_USE="?? ( mimalloc hardened-malloc )"
 
 QA_SONAME="usr/lib/libc.so"
 QA_DT_NEEDED="usr/lib/libc.so"
@@ -78,6 +81,13 @@ pkg_setup() {
 		esac
 	fi
 
+	if use hardened-malloc ; then
+		case ${CTARGET} in
+			x86_64-*|aarch64-*|riscv64-*|powerpc64*|mips64*|s390x-*|loongarch64-*) ;;
+			*) die "USE=hardened-malloc only supports 64-bit targets" ;;
+		esac
+	fi
+
 	# Fix for bug #667126, copied from glibc ebuild:
 	# make sure host make.conf doesn't pollute us
 	if target_is_not_host || tc-is-cross-compiler ; then
@@ -106,9 +116,13 @@ src_prepare() {
 	cp "${DISTDIR}/${GETENT_FILE}" "${WORKDIR}"/misc/getent.c || die
 	cp "${DISTDIR}"/iconv.c "${WORKDIR}"/misc/iconv.c || die
 
-	if use mimalloc ; then
+	if use mimalloc || use hardened-malloc ; then
 		mkdir -p src/malloc/external || die
-		cp "${FILESDIR}"/mimalloc-glue.c src/malloc/external/mimalloc-glue.c || die
+		if use mimalloc ; then
+			cp "${FILESDIR}"/mimalloc-glue.c src/malloc/external/mimalloc-glue.c || die
+		else
+			cp "${FILESDIR}"/hardened-malloc-glue.c src/malloc/external/hardened-malloc-glue.c || die
+		fi
 		cp "${FILESDIR}"/mimalloc-verify-syms.sh src/malloc/external/verify-syms.sh || die
 		chmod +x src/malloc/external/verify-syms.sh || die
 	fi
@@ -129,7 +143,7 @@ src_configure() {
 		--syslibdir="${EPREFIX}${sysroot}/lib"
 		--disable-gcc-wrapper
 	)
-	if use mimalloc ; then
+	if use mimalloc || use hardened-malloc ; then
 		myconf+=( --with-malloc=external )
 	fi
 
@@ -143,7 +157,16 @@ src_compile() {
 	local emakeargs=()
 	if use mimalloc ; then
 		emakeargs+=(
+			EXT_MALLOC=mimalloc
 			MIMALLOC_DIR="${WORKDIR}/mimalloc-${MIMALLOC_PV}"
+			OBJCOPY="$(tc-getOBJCOPY)"
+			NM="$(tc-getNM)"
+			READELF="$(tc-getREADELF)"
+		)
+	elif use hardened-malloc ; then
+		emakeargs+=(
+			EXT_MALLOC=hardened_malloc
+			HARDENED_MALLOC_DIR="${WORKDIR}/hardened_malloc-${HARDENED_MALLOC_PV}"
 			OBJCOPY="$(tc-getOBJCOPY)"
 			NM="$(tc-getNM)"
 			READELF="$(tc-getREADELF)"
@@ -171,7 +194,16 @@ src_install() {
 	local emakeargs=()
 	if use mimalloc ; then
 		emakeargs+=(
+			EXT_MALLOC=mimalloc
 			MIMALLOC_DIR="${WORKDIR}/mimalloc-${MIMALLOC_PV}"
+			OBJCOPY="$(tc-getOBJCOPY)"
+			NM="$(tc-getNM)"
+			READELF="$(tc-getREADELF)"
+		)
+	elif use hardened-malloc ; then
+		emakeargs+=(
+			EXT_MALLOC=hardened_malloc
+			HARDENED_MALLOC_DIR="${WORKDIR}/hardened_malloc-${HARDENED_MALLOC_PV}"
 			OBJCOPY="$(tc-getOBJCOPY)"
 			NM="$(tc-getNM)"
 			READELF="$(tc-getREADELF)"
