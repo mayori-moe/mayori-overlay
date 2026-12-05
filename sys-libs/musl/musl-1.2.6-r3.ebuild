@@ -42,7 +42,7 @@ SRC_URI+="
 
 LICENSE="MIT LGPL-2 GPL-2"
 SLOT="0"
-IUSE="crypt hardened-malloc headers-only +mimalloc rpmalloc split-usr"
+IUSE="crypt hardened-malloc headers-only mimalloc rpmalloc split-usr"
 REQUIRED_USE="?? ( mimalloc hardened-malloc rpmalloc )"
 
 QA_SONAME="usr/lib/libc.so"
@@ -67,12 +67,41 @@ PATCHES=(
 	"${FILESDIR}"/${P}-riscv32-syscalls.patch
 	"${FILESDIR}"/${P}-riscv32-syscalls-2.patch
 	"${FILESDIR}"/${PN}-1.2.6-CVE-2026-107891.patch
-	"${FILESDIR}"/${P}-external-malloc.patch
-	"${FILESDIR}"/${P}-init-tp-tsd.patch
 )
 
 just_headers() {
 	use headers-only && target_is_not_host
+}
+
+external_allocator() {
+	just_headers && return 0
+	if use mimalloc ; then
+		printf '%s\n' mimalloc
+	elif use hardened-malloc ; then
+		printf '%s\n' hardened_malloc
+	elif use rpmalloc ; then
+		printf '%s\n' rpmalloc
+	fi
+}
+
+musl_emake() {
+	local allocator
+	allocator=$(external_allocator)
+	local args=()
+	case ${allocator} in
+		mimalloc) args+=( MIMALLOC_DIR="${WORKDIR}/mimalloc-${MIMALLOC_PV}" ) ;;
+		hardened_malloc) args+=( HARDENED_MALLOC_DIR="${WORKDIR}/hardened_malloc-${HARDENED_MALLOC_PV}" ) ;;
+		rpmalloc) args+=( RPMALLOC_DIR="${WORKDIR}/rpmalloc-${RPMALLOC_COMMIT}" ) ;;
+	esac
+	if [[ -n ${allocator} ]] ; then
+		args+=(
+			EXT_MALLOC="${allocator}"
+			OBJCOPY="$(tc-getOBJCOPY)"
+			NM="$(tc-getNM)"
+			READELF="$(tc-getREADELF)"
+		)
+	fi
+	emake "${args[@]}" "$@"
 }
 
 pkg_setup() {
@@ -83,11 +112,20 @@ pkg_setup() {
 		esac
 	fi
 
-	if use hardened-malloc ; then
+	local allocator
+	allocator=$(external_allocator)
+	if [[ ${allocator} == hardened_malloc || ${allocator} == rpmalloc ]] ; then
 		case ${CTARGET} in
+			*-muslx32*|*-musln32*) die "${allocator} requires a 64-bit ABI" ;;
 			x86_64-*|aarch64-*|riscv64-*|powerpc64*|mips64*|s390x-*|loongarch64-*) ;;
-			*) die "USE=hardened-malloc only supports 64-bit targets" ;;
+			*) die "${allocator} requires a 64-bit ABI" ;;
 		esac
+	fi
+	if [[ ${allocator} == hardened_malloc ]] && ! target_is_not_host ; then
+		local page_size
+		if page_size=$(getconf PAGESIZE 2>/dev/null) && [[ ${page_size} != 4096 ]] ; then
+			die "USE=hardened-malloc requires a kernel with 4 KiB pages (found ${page_size} bytes)"
+		fi
 	fi
 
 	# Fix for bug #667126, copied from glibc ebuild:
@@ -111,6 +149,15 @@ src_unpack() {
 }
 
 src_prepare() {
+	local allocator
+	allocator=$(external_allocator)
+	local -a PATCHES=( "${PATCHES[@]}" )
+	if [[ -n ${allocator} ]] ; then
+		PATCHES+=( "${FILESDIR}"/${P}-external-malloc.patch )
+		case ${allocator} in
+			mimalloc|rpmalloc) PATCHES+=( "${FILESDIR}"/${P}-init-tp-tsd.patch ) ;;
+		esac
+	fi
 	default
 
 	mkdir "${WORKDIR}"/misc || die
@@ -118,17 +165,10 @@ src_prepare() {
 	cp "${DISTDIR}/${GETENT_FILE}" "${WORKDIR}"/misc/getent.c || die
 	cp "${DISTDIR}"/iconv.c "${WORKDIR}"/misc/iconv.c || die
 
-	if use mimalloc || use hardened-malloc || use rpmalloc ; then
+	if [[ -n ${allocator} ]] ; then
 		mkdir -p src/malloc/external || die
-		if use mimalloc ; then
-			cp "${FILESDIR}"/mimalloc-glue.c src/malloc/external/mimalloc-glue.c || die
-		elif use hardened-malloc ; then
-			cp "${FILESDIR}"/hardened-malloc-glue.c src/malloc/external/hardened-malloc-glue.c || die
-		else
-			cp "${FILESDIR}"/rpmalloc-glue.c src/malloc/external/rpmalloc-glue.c || die
-		fi
-		cp "${FILESDIR}"/mimalloc-verify-syms.sh src/malloc/external/verify-syms.sh || die
-		chmod +x src/malloc/external/verify-syms.sh || die
+		cp "${FILESDIR}/${allocator//_/-}-glue.c" src/malloc/external/ || die
+		cp "${FILESDIR}"/external-malloc-verify-syms.sh src/malloc/external/verify-syms.sh || die
 	fi
 }
 
@@ -147,7 +187,9 @@ src_configure() {
 		--syslibdir="${EPREFIX}${sysroot}/lib"
 		--disable-gcc-wrapper
 	)
-	if use mimalloc || use hardened-malloc || use rpmalloc ; then
+	local allocator
+	allocator=$(external_allocator)
+	if [[ -n ${allocator} ]] ; then
 		myconf+=( --with-malloc=external )
 	fi
 
@@ -158,34 +200,7 @@ src_compile() {
 	emake obj/include/bits/alltypes.h
 	just_headers && return 0
 
-	local emakeargs=()
-	if use mimalloc ; then
-		emakeargs+=(
-			EXT_MALLOC=mimalloc
-			MIMALLOC_DIR="${WORKDIR}/mimalloc-${MIMALLOC_PV}"
-			OBJCOPY="$(tc-getOBJCOPY)"
-			NM="$(tc-getNM)"
-			READELF="$(tc-getREADELF)"
-		)
-	elif use hardened-malloc ; then
-		emakeargs+=(
-			EXT_MALLOC=hardened_malloc
-			HARDENED_MALLOC_DIR="${WORKDIR}/hardened_malloc-${HARDENED_MALLOC_PV}"
-			OBJCOPY="$(tc-getOBJCOPY)"
-			NM="$(tc-getNM)"
-			READELF="$(tc-getREADELF)"
-		)
-	elif use rpmalloc ; then
-		emakeargs+=(
-			EXT_MALLOC=rpmalloc
-			RPMALLOC_DIR="${WORKDIR}/rpmalloc-${RPMALLOC_COMMIT}"
-			OBJCOPY="$(tc-getOBJCOPY)"
-			NM="$(tc-getNM)"
-			READELF="$(tc-getREADELF)"
-		)
-	fi
-
-	emake "${emakeargs[@]}"
+	musl_emake
 	if ! is_crosspkg ; then
 		emake -C "${T}" getconf getent iconv \
 			CC="$(tc-getCC)" \
@@ -203,34 +218,7 @@ src_install() {
 	local target="install"
 	just_headers && target="install-headers"
 
-	local emakeargs=()
-	if use mimalloc ; then
-		emakeargs+=(
-			EXT_MALLOC=mimalloc
-			MIMALLOC_DIR="${WORKDIR}/mimalloc-${MIMALLOC_PV}"
-			OBJCOPY="$(tc-getOBJCOPY)"
-			NM="$(tc-getNM)"
-			READELF="$(tc-getREADELF)"
-		)
-	elif use hardened-malloc ; then
-		emakeargs+=(
-			EXT_MALLOC=hardened_malloc
-			HARDENED_MALLOC_DIR="${WORKDIR}/hardened_malloc-${HARDENED_MALLOC_PV}"
-			OBJCOPY="$(tc-getOBJCOPY)"
-			NM="$(tc-getNM)"
-			READELF="$(tc-getREADELF)"
-		)
-	elif use rpmalloc ; then
-		emakeargs+=(
-			EXT_MALLOC=rpmalloc
-			RPMALLOC_DIR="${WORKDIR}/rpmalloc-${RPMALLOC_COMMIT}"
-			OBJCOPY="$(tc-getOBJCOPY)"
-			NM="$(tc-getNM)"
-			READELF="$(tc-getREADELF)"
-		)
-	fi
-
-	emake DESTDIR="${D}" "${emakeargs[@]}" ${target}
+	musl_emake DESTDIR="${D}" "${target}"
 	just_headers && return 0
 
 	# musl provides ldd via a sym link to its ld.so
@@ -349,6 +337,9 @@ pkg_preinst() {
 
 pkg_postinst() {
 	if use hardened-malloc && ! just_headers ; then
+		ewarn "USE=hardened-malloc requires a kernel with 4 KiB pages."
+		ewarn "It reserves several TiB of virtual address space during initialization."
+		ewarn "A low RLIMIT_AS (ulimit -v or LimitAS=) can abort programs during startup."
 		ewarn "USE=hardened-malloc creates a large number of memory mappings (guard slabs"
 		ewarn "and guard regions). Make sure to raise vm.max_map_count substantially to"
 		ewarn "avoid ENOMEM failures, e.g. in /etc/sysctl.d/99-hardened-malloc.conf:"

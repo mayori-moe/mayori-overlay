@@ -9,9 +9,7 @@
 
 /* Configure mimalloc for embedding directly inside musl libc */
 #define MI_LIBC_MUSL               1
-#define MI_TLS_MODEL_FIXED         1
-#define MI_TLS_MODEL_FIXED_DEFAULT 0
-#define MI_TLS_MODEL_FIXED_CACHED  1
+#define MI_TLS_MODEL_PTHREADS      1
 #define MI_NO_CXX_NEW_HANDLER      1
 #define MI_NO_PTHREAD_ATFORK       1
 #define MI_NO_GETENV               1
@@ -41,17 +39,12 @@
 
 /*
  * Undefine musl internal convenience macros that collide with identifiers
- * inside upstream mimalloc (e.g., mi_random_ctx_t::weak, syscall()).
+ * inside upstream mimalloc. In particular, its compile-time page size
+ * heuristic must never see musl's runtime PAGE_SIZE.
  */
+#undef PAGE_SIZE
 #undef weak
 #undef syscall
-
-/*
- * Fast fixed per-thread heap slots stored directly in struct pthread
- * (non-ABI Part 2, cache-line 0 alongside self/canary/tid/errno_val).
- * Preserved across ldso's initial_tls replacement in __init_tp().
- */
-#define MI_PRIM_THREAD_POINTER() (__pthread_self()->malloc_tls)
 
 /*
  * Stable per-thread identifier for mimalloc:
@@ -88,68 +81,11 @@
 #define pthread_mutex_unlock  __pthread_mutex_unlock
 
 /*
- * Include upstream mimalloc unity build WITHOUT visibility push(hidden), so
- * system headers/externs included by mimalloc (environ, getauxval, getrusage,
- * prctl, sysinfo, ...) keep DEFAULT visibility and do not hide libc.so exports.
- * Internal mimalloc definitions are localized afterwards via objcopy
- * --keep-global-symbol=... (and intra-TU calls avoid PLT/GOT via
- * -fno-semantic-interposition).
- *
- * Mirrors mimalloc/src/static.c while scoping MI_TLS_MODEL_PTHREADS strictly
- * around util/threadlocal.c so its auxiliary slots do not emit __thread (.tbss)
- * in libc.so while the hot allocation path uses MI_TLS_MODEL_FIXED.
+ * Use the upstream unity build and pthread TLS model. musl installs its
+ * main-thread TSD array before the loader's first allocation and preserves
+ * it across TLS replacement.
  */
-#include "mimalloc.h"
-
-#if defined(__GNUC__) || defined(__clang__)
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wundef"
-#endif
-
-#include "prim/os.c"
-#include "prim/prim.c"
-#include "prim/prim-tls.c"
-
-#include "util/libc.c"
-#include "util/memid.c"
-#include "util/options.c"
-#include "util/random.c"
-#include "util/stats.c"
-
-#define MI_TLS_MODEL_PTHREADS 1
-#include "util/threadlocal.c"
-#undef MI_TLS_MODEL_PTHREADS
-
-#include "arena/arena.c"
-#include "arena/arena-alloc.c"
-#include "arena/arena-page.c"
-#include "arena/arena-page-alloc.c"
-#include "arena/arena-heap.c"
-#include "arena/bitmap-chunk.c"
-#include "arena/bitmap.c"
-
-#include "alloc/alloc.c"
-#include "alloc/alloc-generic.c"
-#include "alloc/alloc-aligned.c"
-#include "alloc/alloc-posix.c"
-#include "alloc/page.c"
-#include "alloc/page-queue.c"
-
-#include "heap/heap.c"
-#include "heap/process.c"
-#include "heap/page-map.c"
-#include "heap/subproc.c"
-#include "heap/theap.c"
-
-#include "profile/sample-guarded.c"
-#include "profile/sample-profile.c"
-#include "profile/pprof.c"
-#include "profile/pprof-os.c"
-#include "profile/pprof-write.c"
-
-#if defined(__GNUC__) || defined(__clang__)
-#pragma GCC diagnostic pop
-#endif
+#include "static.c"
 
 /* Restore macro names for any following code */
 #undef pthread_getspecific
@@ -238,7 +174,10 @@ void *mimalloc_aligned_alloc_replaced(void)
 
 static mi_decl_func_align void *mimalloc_aligned_alloc(size_t align, size_t len)
 {
-	if (__builtin_expect(__malloc_replaced && !__aligned_alloc_replaced, 0))
+	void *(*cur_malloc)(size_t) = malloc;
+	__asm__("" : "+r"(cur_malloc));
+	if (__builtin_expect(!__aligned_alloc_replaced &&
+	    (__malloc_replaced || cur_malloc != __libc_malloc_impl), 0))
 		return mimalloc_aligned_alloc_replaced();
 	return mi_aligned_alloc(align, len);
 }

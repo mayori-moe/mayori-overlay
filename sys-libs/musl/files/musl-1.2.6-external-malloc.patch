@@ -1,8 +1,7 @@
 diff --git a/Makefile b/Makefile
-index 3ad88b3..08762d1 100644
 --- a/Makefile
 +++ b/Makefile
-@@ -18,7 +18,8 @@ libdir = $(prefix)/lib
+@@ -18,7 +18,8 @@
  syslibdir = /lib
  
  MALLOC_DIR = mallocng
@@ -12,7 +11,7 @@ index 3ad88b3..08762d1 100644
  BASE_GLOBS = $(addsuffix /*.c,$(SRC_DIRS))
  ARCH_GLOBS = $(addsuffix /$(ARCH)/*.[csS],$(SRC_DIRS))
  BASE_SRCS = $(sort $(wildcard $(BASE_GLOBS)))
-@@ -54,6 +55,9 @@ LDFLAGS_ALL = $(LDFLAGS_AUTO) $(LDFLAGS)
+@@ -54,6 +55,9 @@
  
  AR      = $(CROSS_COMPILE)ar
  RANLIB  = $(CROSS_COMPILE)ranlib
@@ -22,7 +21,7 @@ index 3ad88b3..08762d1 100644
  INSTALL = $(srcdir)/tools/install.sh
  
  ARCH_INCLUDES = $(wildcard $(srcdir)/arch/$(ARCH)/bits/*.h)
-@@ -86,11 +90,66 @@ all:
+@@ -86,11 +90,64 @@
  
  else
  
@@ -32,7 +31,10 @@ index 3ad88b3..08762d1 100644
 +LIBC_OBJS := $(filter-out $(EXT_MALLOC_SKIP),$(LIBC_OBJS))
 +EXT_MALLOC ?= mimalloc
 +EXT_MALLOC_VERIFY ?= $(srcdir)/src/malloc/external/verify-syms.sh
-+EXT_MALLOC_COMMON_CFLAGS = -fPIC \
++.DELETE_ON_ERROR:
++
++CFLAGS_ALL += $(EXT_MALLOC_TLS_FLAGS)
++EXT_MALLOC_COMMON_CFLAGS = $(EXT_MALLOC_TLS_FLAGS) -fPIC \
 +	-fdata-sections -ffunction-sections -fno-semantic-interposition \
 +	-fno-builtin-malloc -fno-builtin-calloc -fno-builtin-realloc -fno-builtin-free \
 +	-D_GNU_SOURCE -D_XOPEN_SOURCE=700 \
@@ -48,13 +50,14 @@ index 3ad88b3..08762d1 100644
 +	-I$(HARDENED_MALLOC_DIR)/include -iquote $(HARDENED_MALLOC_DIR) \
 +	$(CPPFLAGS) $(CFLAGS) -O3
 +else ifeq ($(EXT_MALLOC),rpmalloc)
++EXT_MALLOC_TLS_FLAGS = -DMUSL_RPMALLOC_CONTEXT
 +EXT_MALLOC_OBJ ?= obj/rpmalloc.o
 +RPMALLOC_DIR ?= $(srcdir)/../rpmalloc
 +EXT_MALLOC_GLUE ?= $(srcdir)/src/malloc/external/rpmalloc-glue.c
 +EXT_MALLOC_CFLAGS ?= -std=gnu11 $(EXT_MALLOC_COMMON_CFLAGS) \
 +	-I$(RPMALLOC_DIR)/rpmalloc \
-+	$(CPPFLAGS) $(CFLAGS) -O3
-+else
++	$(CPPFLAGS) $(CFLAGS) -fno-strict-aliasing -O3
++else ifeq ($(EXT_MALLOC),mimalloc)
 +EXT_MALLOC_OBJ ?= obj/mimalloc.o
 +MIMALLOC_DIR ?= $(srcdir)/../mimalloc
 +MIMALLOC_GLUE ?= $(srcdir)/src/malloc/external/mimalloc-glue.c
@@ -63,74 +66,70 @@ index 3ad88b3..08762d1 100644
 +	-I$(MIMALLOC_DIR)/include -I$(MIMALLOC_DIR)/src \
 +	$(CPPFLAGS) $(CFLAGS) -O3
 +EXT_MALLOC_CFLAGS ?= $(MIMALLOC_CFLAGS)
++else
++$(error unknown external allocator: $(EXT_MALLOC))
 +endif
 +
-+EXT_MALLOC_KEEP_SYMS = \
-+	--keep-global-symbol=malloc \
-+	--keep-global-symbol=calloc \
-+	--keep-global-symbol=realloc \
-+	--keep-global-symbol=free \
-+	--keep-global-symbol=aligned_alloc \
-+	--keep-global-symbol=malloc_usable_size \
-+	--keep-global-symbol=__libc_malloc \
-+	--keep-global-symbol=__libc_malloc_impl \
-+	--keep-global-symbol=__libc_calloc \
-+	--keep-global-symbol=__libc_realloc \
-+	--keep-global-symbol=__libc_free \
-+	--keep-global-symbol=__malloc_donate \
-+	--keep-global-symbol=__malloc_atfork
++EXT_MALLOC_SYMS = malloc calloc realloc free aligned_alloc malloc_usable_size \
++	__libc_malloc __libc_malloc_impl __libc_calloc __libc_realloc __libc_free \
++	__malloc_donate __malloc_atfork
++EXT_MALLOC_KEEP_SYMS = $(addprefix --keep-global-symbol=,$(EXT_MALLOC_SYMS))
++EXT_MALLOC_ROOT_SYMS = $(addprefix -Wl$(comma)--undefined=,$(EXT_MALLOC_SYMS))
++comma := ,
 +endif
 +
  all: $(ALL_LIBS) $(ALL_TOOLS)
  
 -OBJ_DIRS = $(sort $(patsubst %/,%,$(dir $(ALL_LIBS) $(ALL_TOOLS) $(ALL_OBJS) $(GENH) $(GENH_INT))) obj/include)
-+OBJ_DIRS = $(sort $(patsubst %/,%,$(dir $(ALL_LIBS) $(ALL_TOOLS) $(ALL_OBJS) $(GENH) $(GENH_INT) $(EXT_MALLOC_OBJ))) obj/include)
- 
+-
 -$(ALL_LIBS) $(ALL_TOOLS) $(ALL_OBJS) $(ALL_OBJS:%.o=%.lo) $(GENH) $(GENH_INT): | $(OBJ_DIRS)
++OBJ_DIRS = $(sort $(patsubst %/,%,$(dir $(ALL_LIBS) $(ALL_TOOLS) $(ALL_OBJS) $(GENH) $(GENH_INT) $(EXT_MALLOC_OBJ))) obj/include)
++
 +$(ALL_LIBS) $(ALL_TOOLS) $(ALL_OBJS) $(ALL_OBJS:%.o=%.lo) $(GENH) $(GENH_INT) $(EXT_MALLOC_OBJ): | $(OBJ_DIRS)
  
  $(OBJ_DIRS):
  	mkdir -p $@
-@@ -158,14 +217,30 @@ obj/%.lo: $(srcdir)/%.S
+@@ -158,14 +215,31 @@
  obj/%.lo: $(srcdir)/%.c $(GENH) $(IMPH)
  	$(CC_CMD)
  
 -lib/libc.so: $(LOBJS) $(LDSO_OBJS)
 +ifeq ($(MALLOC_DIR),external)
-+$(EXT_MALLOC_OBJ): $(EXT_MALLOC_GLUE) $(GENH) $(IMPH)
-+	$(CC) $(EXT_MALLOC_CFLAGS) -c -o $@.raw $<
-+	$(OBJCOPY) $(EXT_MALLOC_KEEP_SYMS) -R '.tbss*' $@.raw $@
-+	rm -f $@.raw
-+	@if [ -f "$(EXT_MALLOC_VERIFY)" ]; then \
-+		NM="$(NM)" READELF="$(READELF)" sh "$(EXT_MALLOC_VERIFY)" obj $@; \
-+	fi
++-include $(EXT_MALLOC_OBJ).d
++$(EXT_MALLOC_OBJ): $(EXT_MALLOC_GLUE) $(EXT_MALLOC_VERIFY) $(GENH) $(IMPH)
++	$(CC) $(EXT_MALLOC_CFLAGS) -MMD -MP -MF $@.d -MT $@ -c -o $@.raw $<
++	$(OBJCOPY) $(EXT_MALLOC_KEEP_SYMS) $@.raw $@.local
++	# Keep the libc hooks and constructors, dropping unreachable upstream code/data.
++	$(CC) $(CFLAGS) -nostdlib -no-pie -r -Wl,--gc-sections $(EXT_MALLOC_ROOT_SYMS) -o $@ $@.local
++	rm -f $@.raw $@.local
++	NM="$(NM)" READELF="$(READELF)" sh "$(EXT_MALLOC_VERIFY)" obj $@
 +endif
 +
 +lib/libc.so: $(LOBJS) $(LDSO_OBJS) $(EXT_MALLOC_OBJ)
  	$(CC) $(CFLAGS_ALL) $(LDFLAGS_ALL) -nostdlib -shared \
 -	-Wl,-e,_dlstart -o $@ $(LOBJS) $(LDSO_OBJS) $(LIBCC)
-+	-Wl,-e,_dlstart -o $@ $(LOBJS) $(LDSO_OBJS) $(EXT_MALLOC_OBJ) $(LIBCC)
-+	@if [ "$(MALLOC_DIR)" = "external" ] && [ -f "$(EXT_MALLOC_VERIFY)" ]; then \
-+		NM="$(NM)" READELF="$(READELF)" sh "$(EXT_MALLOC_VERIFY)" dso $@; \
-+	fi
- 
+-
 -lib/libc.a: $(AOBJS)
++	-Wl,-e,_dlstart -o $@ $(LOBJS) $(LDSO_OBJS) $(EXT_MALLOC_OBJ) $(LIBCC)
++ifeq ($(MALLOC_DIR),external)
++	NM="$(NM)" READELF="$(READELF)" sh "$(EXT_MALLOC_VERIFY)" dso $@
++endif
++
 +lib/libc.a: $(AOBJS) $(EXT_MALLOC_OBJ)
  	rm -f $@
 -	$(AR) rc $@ $(AOBJS)
 +	$(AR) rc $@ $(AOBJS) $(EXT_MALLOC_OBJ)
  	$(RANLIB) $@
-+	@if [ "$(MALLOC_DIR)" = "external" ] && [ -f "$(EXT_MALLOC_VERIFY)" ]; then \
-+		NM="$(NM)" READELF="$(READELF)" sh "$(EXT_MALLOC_VERIFY)" ar $@; \
-+	fi
++ifeq ($(MALLOC_DIR),external)
++	NM="$(NM)" READELF="$(READELF)" sh "$(EXT_MALLOC_VERIFY)" ar $@
++endif
  
  $(EMPTY_LIBS):
  	rm -f $@
 diff --git a/configure b/configure
-index bc9fbe4..18c676b 100755
 --- a/configure
 +++ b/configure
-@@ -222,7 +222,7 @@ trap 'rm "$tmpc"' EXIT INT QUIT TERM HUP
+@@ -222,7 +222,7 @@
  #
  # Check that the requested malloc implementation exists
  #

@@ -233,38 +233,12 @@ static inline void *rp_thread_id_ptr(void)
 
 #define __builtin_thread_pointer() rp_thread_id_ptr()
 
-/*
- * Intercept pthread key lifecycle:
- * - Wrap rpmalloc_thread_destructor() with rp_thread_dtor() so worker threads
- *   recycle their thread_context_t slot on exit without leaking.
- * - Inline pthread_setspecific() directly into self->tsd[] to avoid PLT/GOT
- *   overhead on thread attach/finalize.
- * - Make pthread_key_delete() a no-op: libc.so is never unloaded before
- *   _Exit(), so rpmalloc_module_detach() must not acquire __tl_lock() during
- *   process exit.
- */
-static void rp_thread_dtor(void *value);
-
-static inline int rp_setspecific(pthread_key_t k, const void *x)
-{
-	struct pthread *self = __pthread_self();
-	if (__builtin_expect(!self->tsd, 0))
-		self->tsd = __pthread_tsd_main;
-	if (self->tsd[k] != x) {
-		self->tsd[k] = (void *)x;
-		self->tsd_used = 1;
-	}
-	return 0;
-}
-
-#define pthread_key_create(k, d) __pthread_key_create((k), rp_thread_dtor)
-#define pthread_key_delete(k)    ((void)(k), 0)
-#define pthread_setspecific      rp_setspecific
+#define pthread_key_create __pthread_key_create
+#define pthread_key_delete __pthread_key_delete
 
 /*
  * Redirect upstream's single `_Thread_local thread_context_t global_thread`
- * declaration to a per-thread pointer stored in musl's struct pthread
- * (`malloc_tls[0]`), so libc.so emits zero PT_TLS (.tbss/.tdata) sections:
+ * declaration to storage in musl's struct pthread so libc.so emits no PT_TLS:
  *   `static _Thread_local thread_context_t global_thread TLS_MODEL = {...};`
  * expands to a forward declaration `static thread_context_t (*rp_thread_ctx());`
  * plus an unused static initializer, while every expression referencing
@@ -298,7 +272,6 @@ static inline int rp_setspecific(pthread_key_t k, const void *x)
 #undef __builtin_thread_pointer
 #undef pthread_key_create
 #undef pthread_key_delete
-#undef pthread_setspecific
 #undef open
 #undef read
 #undef close
@@ -317,129 +290,20 @@ static inline int rp_setspecific(pthread_key_t k, const void *x)
 #undef snprintf
 #undef syscall
 
-/* --------------------------------------------------------------------------
- * Per-thread thread_context_t storage backed by struct pthread::malloc_tls[0]
- * -------------------------------------------------------------------------- */
+_Static_assert(sizeof(void *) == 8, "rpmalloc requires a 64-bit ABI");
+_Static_assert(sizeof(thread_context_t) <= sizeof(((struct pthread *)0)->malloc_context),
+               "rpmalloc thread context no longer fits in musl storage");
+_Static_assert(offsetof(struct pthread, malloc_context) % _Alignof(thread_context_t) == 0 &&
+               _Alignof(struct pthread) >= _Alignof(thread_context_t),
+               "rpmalloc thread context alignment changed");
 
-typedef struct rp_ctx_node {
-	union {
-		thread_context_t ctx;
-		struct rp_ctx_node *next;
-	} u;
-} rp_ctx_node_t;
-
-static volatile int rp_ctx_lock[2];
-static rp_ctx_node_t *rp_ctx_freelist;
-static rp_ctx_node_t rp_ctx_static_pool[16];
-static size_t rp_ctx_static_used;
-static thread_context_t rp_main_ctx = {&global_heap_fallback, 0, 0, 0, 0, 0, 0};
-
-static __attribute__((__noinline__, __cold__))
-thread_context_t *rp_ctx_alloc(void)
-{
-	rp_ctx_node_t *node = 0;
-
-	LOCK(rp_ctx_lock);
-	if (rp_ctx_freelist) {
-		node = rp_ctx_freelist;
-		rp_ctx_freelist = node->u.next;
-	} else if (rp_ctx_static_used < (sizeof(rp_ctx_static_pool) / sizeof(rp_ctx_static_pool[0]))) {
-		node = &rp_ctx_static_pool[rp_ctx_static_used++];
-	}
-	UNLOCK(rp_ctx_lock);
-
-	if (!node) {
-		size_t page_sz = os_page_size ? os_page_size : 4096;
-		void *mem = __mmap(0, page_sz, PROT_READ | PROT_WRITE,
-		                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-		if (mem == MAP_FAILED)
-			abort();
-		rp_ctx_node_t *nodes = (rp_ctx_node_t *)mem;
-		size_t count = page_sz / sizeof(rp_ctx_node_t);
-		node = &nodes[0];
-		if (count > 1) {
-			for (size_t i = 1; i + 1 < count; ++i)
-				nodes[i].u.next = &nodes[i + 1];
-			LOCK(rp_ctx_lock);
-			nodes[count - 1].u.next = rp_ctx_freelist;
-			rp_ctx_freelist = &nodes[1];
-			UNLOCK(rp_ctx_lock);
-		}
-	}
-
-	node->u.ctx = (thread_context_t){&global_heap_fallback, 0, 0, 0, 0, 0, 0};
-	return &node->u.ctx;
-}
-
-static void rp_ctx_free(thread_context_t *ctx)
-{
-	rp_ctx_node_t *node = (rp_ctx_node_t *)ctx;
-	LOCK(rp_ctx_lock);
-	node->u.next = rp_ctx_freelist;
-	rp_ctx_freelist = node;
-	UNLOCK(rp_ctx_lock);
-}
-
-static __attribute__((__noinline__, __cold__))
-thread_context_t *rp_thread_ctx_init(void)
-{
-	struct pthread *self = __pthread_self();
-	if (__builtin_expect(!self->tsd, 0))
-		self->tsd = __pthread_tsd_main;
-
-	thread_context_t *ctx;
-	if (self->tsd == __pthread_tsd_main) {
-		ctx = &rp_main_ctx;
-	} else {
-		ctx = rp_ctx_alloc();
-		/*
-		 * Arm the thread exit destructor immediately so even a thread
-		 * that only performs a single cross-thread free() recycles its
-		 * thread_context_t upon exit.
-		 */
-		if (pthread_key_created)
-			rp_setspecific(pthread_key, &global_heap_fallback);
-	}
-	self->malloc_tls[0] = ctx;
-	return ctx;
-}
-
+/* pthread creation zeroes this storage. An uninitialized context has no heap. */
 static inline thread_context_t *rp_thread_ctx(void)
 {
-#if defined(__x86_64__) && defined(__SEG_FS) && !defined(TLS_ABOVE_TP)
-	thread_context_t *ctx = *(thread_context_t *const __seg_fs *)offsetof(struct pthread, malloc_tls[0]);
-#else
-	thread_context_t *ctx = (thread_context_t *)__pthread_self()->malloc_tls[0];
-#endif
-	if (__builtin_expect(ctx != 0, 1))
-		return ctx;
-	return rp_thread_ctx_init();
-}
-
-static void rp_thread_dtor(void *value)
-{
-	rpmalloc_thread_destructor(value);
-
-	if (get_thread_id() == global_main_thread_id)
-		return;
-
-	struct pthread *self = __pthread_self();
-	thread_context_t *ctx = (thread_context_t *)self->malloc_tls[0];
-	if (!ctx || ctx == &rp_main_ctx)
-		return;
-
-	/*
-	 * On the first pass for a thread that owned a real heap,
-	 * rpmalloc_thread_finalize() calls set_thread_heap(global_heap_default)
-	 * which re-arms self->tsd[pthread_key]. Wait until the final pass
-	 * leaves self->tsd[pthread_key] == 0 before recycling ctx.
-	 */
-	if (pthread_key_created && self->tsd[pthread_key] != 0)
-		return;
-	if (ctx->heap == global_heap_default && !ctx->idle_heap && ctx->chain_count == 0) {
-		self->malloc_tls[0] = 0;
-		rp_ctx_free(ctx);
-	}
+	thread_context_t *ctx = (void *)__pthread_self()->malloc_context;
+	if (__builtin_expect(!ctx->heap, 0))
+		ctx->heap = &global_heap_fallback;
+	return ctx;
 }
 
 /*
@@ -448,15 +312,16 @@ static void rp_thread_dtor(void *value)
  *   main() (and before any worker threads are spawned).
  * - Refreshes global_main_thread_id and main heap ownership in case early
  *   ldso allocations occurred prior to initial_tls replacement on arches that
- *   use inline-asm thread pointers (i386/arm).
+ *   derive the thread ID from the thread context address.
  */
 static void __attribute__((constructor(101), used)) rp_process_attach(void)
 {
 	rpmalloc_initialize(0);
 	__pthread_self()->tsd_used = 1;
 	global_main_thread_id = get_thread_id();
-	if (rp_main_ctx.heap && rp_main_ctx.heap->id != 0)
-		rp_main_ctx.heap->owner_thread = global_main_thread_id;
+	heap_t *heap = get_thread_heap();
+	if (heap->id != 0)
+		heap->owner_thread = global_main_thread_id;
 }
 
 /* --------------------------------------------------------------------------
@@ -472,9 +337,18 @@ void *rp_oom(void)
 	return 0;
 }
 
+/* Upstream's allocation slow paths assume that thread-heap creation succeeds. */
+static inline int rp_heap_ready(void)
+{
+	if (__builtin_expect(get_thread_heap() != global_heap_default, 1))
+		return 1;
+	rpmalloc_initialize(0);
+	return get_thread_heap() != global_heap_default;
+}
+
 static ENTRY_ALIGNED void *rp_malloc(size_t size)
 {
-	if (__builtin_expect(size > PTRDIFF_MAX, 0))
+	if (__builtin_expect(size > PTRDIFF_MAX, 0) || !rp_heap_ready())
 		return rp_oom();
 	void *p = rpmalloc(size);
 	if (__builtin_expect(!p, 0))
@@ -485,7 +359,8 @@ static ENTRY_ALIGNED void *rp_malloc(size_t size)
 static ENTRY_ALIGNED void *rp_libc_calloc(size_t m, size_t n)
 {
 	size_t total;
-	if (__builtin_expect(__builtin_mul_overflow(m, n, &total) || total > PTRDIFF_MAX, 0))
+	if (__builtin_expect(__builtin_mul_overflow(m, n, &total) || total > PTRDIFF_MAX, 0) ||
+	    !rp_heap_ready())
 		return rp_oom();
 	void *p = rpzalloc(total);
 	if (__builtin_expect(!p, 0))
@@ -493,9 +368,91 @@ static ENTRY_ALIGNED void *rp_libc_calloc(size_t m, size_t n)
 	return p;
 }
 
+/*
+ * rpmalloc's span metadata only covers its native alignment range. Track
+ * larger alignments separately, so a normal rpmalloc pointer is never
+ * interpreted as mapping metadata.
+ */
+struct rp_aligned_mapping {
+	struct rp_aligned_mapping *next;
+	void *ptr;
+	size_t size;
+	size_t mapped_size;
+};
+
+static struct rp_aligned_mapping *rp_aligned_mappings;
+static volatile int rp_aligned_lock[1];
+
+static void *rp_map_aligned(size_t align, size_t size)
+{
+	if (!size)
+		size = 1;
+	size_t mapped_size;
+	if (__builtin_add_overflow(size, align - 1 + sizeof(struct rp_aligned_mapping),
+	                           &mapped_size) || mapped_size >= PTRDIFF_MAX)
+		return rp_oom();
+
+	LOCK(rp_aligned_lock);
+	struct rp_aligned_mapping *mapping = __mmap(0, mapped_size, PROT_READ | PROT_WRITE,
+	                                           MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (mapping == MAP_FAILED) {
+		UNLOCK(rp_aligned_lock);
+		return rp_oom();
+	}
+	void *ptr = (void *)(((uintptr_t)(mapping + 1) + align - 1) & ~(uintptr_t)(align - 1));
+	*mapping = (struct rp_aligned_mapping){rp_aligned_mappings, ptr, size, mapped_size};
+	rp_aligned_mappings = mapping;
+	UNLOCK(rp_aligned_lock);
+	return ptr;
+}
+
+static size_t rp_aligned_size(void *ptr, int release)
+{
+	if (!ptr || ((uintptr_t)ptr & (RPMALLOC_MAX_ALIGNMENT - 1)))
+		return 0;
+
+	LOCK(rp_aligned_lock);
+	struct rp_aligned_mapping **link = &rp_aligned_mappings;
+	while (*link && (*link)->ptr != ptr)
+		link = &(*link)->next;
+	struct rp_aligned_mapping *mapping = *link;
+	size_t size = mapping ? mapping->size : 0;
+	if (mapping && release) {
+		*link = mapping->next;
+		rp_os_munmap(mapping, mapping->mapped_size);
+	}
+	UNLOCK(rp_aligned_lock);
+	return size;
+}
+
+static ENTRY_ALIGNED void rp_free(void *ptr)
+{
+	if (!rp_aligned_size(ptr, 1))
+		rpfree(ptr);
+}
+
+static size_t rp_usable_size(void *ptr)
+{
+	size_t size = rp_aligned_size(ptr, 0);
+	return size ? size : rpmalloc_usable_size(ptr);
+}
+
 static ENTRY_ALIGNED void *rp_realloc(void *ptr, size_t size)
 {
 	if (__builtin_expect(size > PTRDIFF_MAX, 0))
+		return rp_oom();
+	size_t old_size = rp_aligned_size(ptr, 0);
+	if (old_size) {
+		if (size <= old_size)
+			return ptr;
+		void *p = rp_malloc(size);
+		if (p) {
+			memcpy(p, ptr, old_size);
+			rp_free(ptr);
+		}
+		return p;
+	}
+	if (!rp_heap_ready())
 		return rp_oom();
 	void *p = rprealloc(ptr, size);
 	if (__builtin_expect(!p, 0))
@@ -517,7 +474,7 @@ rp_alias_hidden(rp_malloc,      __libc_malloc_impl);
 rp_alias_hidden(rp_malloc,      __libc_malloc);
 rp_alias_hidden(rp_libc_calloc, __libc_calloc);
 rp_alias_hidden(rp_realloc,     __libc_realloc);
-rp_alias_hidden(rpfree,         __libc_free);
+rp_alias_hidden(rp_free,       __libc_free);
 
 hidden void __malloc_donate(char *start, char *end)
 {
@@ -535,7 +492,7 @@ hidden void __malloc_atfork(int who)
 		 *   1. global_heap_lock (wait until !global_heap_creating)
 		 *   2. global_page_orphan_lock (nested under heap_lock in page_orphan_full)
 		 *   3. global_huge_cache.lock (leaf in upstream rpmalloc)
-		 *   4. rp_ctx_lock (strict leaf in glue)
+		 *   4. rp_aligned_lock (strict leaf in glue)
 		 */
 		heap_lock_acquire();
 		{
@@ -550,17 +507,16 @@ hidden void __malloc_atfork(int who)
 #if HUGE_CACHE_SLOT_COUNT
 		huge_cache_lock_acquire();
 #endif
-		LOCK(rp_ctx_lock);
+		LOCK(rp_aligned_lock);
 	} else if (who == 0) {
-		UNLOCK(rp_ctx_lock);
+		UNLOCK(rp_aligned_lock);
 #if HUGE_CACHE_SLOT_COUNT
 		huge_cache_lock_release();
 #endif
 		page_orphan_lock_release();
 		heap_lock_release();
 	} else {
-		rp_ctx_lock[0] = 0;
-		rp_ctx_lock[1] = 0;
+		rp_aligned_lock[0] = 0;
 #if HUGE_CACHE_SLOT_COUNT
 		huge_cache_lock_release();
 #endif
@@ -606,11 +562,16 @@ static ENTRY_ALIGNED void *rp_aligned_alloc(size_t align, size_t len)
 	if (__builtin_expect(!__aligned_alloc_replaced &&
 	    (__malloc_replaced || cur_malloc != __libc_malloc_impl), 0))
 		return rp_oom();
-	if (__builtin_expect(!align || (align & (align - 1)) || align >= RPMALLOC_MAX_ALIGNMENT, 0)) {
+	if (__builtin_expect(!align || (align & (align - 1)), 0)) {
 		errno = EINVAL;
 		return 0;
 	}
-	if (__builtin_expect(len > PTRDIFF_MAX || len + align < len, 0))
+	if (__builtin_expect(len > PTRDIFF_MAX || align >= PTRDIFF_MAX ||
+	    len > PTRDIFF_MAX - align, 0))
+		return rp_oom();
+	if (align >= RPMALLOC_MAX_ALIGNMENT)
+		return rp_map_aligned(align, len);
+	if (!rp_heap_ready())
 		return rp_oom();
 	void *p = rpaligned_alloc(align, len);
 	if (__builtin_expect(!p, 0))
@@ -621,6 +582,6 @@ static ENTRY_ALIGNED void *rp_aligned_alloc(size_t align, size_t len)
 rp_export_weak(rp_malloc,            malloc);
 rp_export_weak(rp_calloc,            calloc);
 rp_export_weak(rp_realloc,           realloc);
-rp_export_weak(rpfree,               free);
+rp_export_weak(rp_free,              free);
 rp_export_weak(rp_aligned_alloc,     aligned_alloc);
-rp_export_weak(rpmalloc_usable_size, malloc_usable_size);
+rp_export_weak(rp_usable_size,       malloc_usable_size);
